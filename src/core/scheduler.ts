@@ -155,6 +155,7 @@ async function fireAutomation(automation: Automation, deps: SchedulerDeps, now: 
       sessionId,
       agentId: automation.agentId,
       userMessage: automation.promptTemplate,
+      inferenceLane: "background",
       model: deps.model,
       worker: deps.worker,
       skills: deps.skills,

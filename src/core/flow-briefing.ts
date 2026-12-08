@@ -107,7 +107,9 @@ export async function generateFlowBriefing(flowId: string, fallbackModel: ModelA
   const model = (await createModelForAgent(lead)) ?? fallbackModel;
 
   const ask = async (extra?: string) =>
-    model.complete([{ role: "system", content: SYSTEM }, { role: "user", content: `EVIDENCE:\n${packet}${extra ? `\n\n${extra}` : ""}\n\nWrite the briefing now.` }], { tools: [] });
+    model.complete([{ role: "system", content: SYSTEM }, { role: "user", content: `EVIDENCE:\n${packet}${extra ? `\n\n${extra}` : ""}\n\nWrite the briefing now.` }], {
+      tools: [], inferenceLane: "background", reasoningMode: "high", maxTokens: 4096,
+    });
   let reply = await ask();
   let text = reply.content.trim();
   let usage = reply.usage;

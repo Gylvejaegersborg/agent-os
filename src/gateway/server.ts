@@ -107,6 +107,7 @@ import {
   getWorkerRecord,
   listToolDefinitions,
   subscribeToAllEvents,
+  publishEvent,
   listAgentRecords,
   getAgentRecord,
   registerAgent,
@@ -168,6 +169,7 @@ import { handleSoundlab } from "./soundlab-routes.js";
 import { buildOps } from "./ops.js";
 import { listSongAssets } from "../core/library.js";
 import type { SessionFocus } from "../core/types.js";
+import { ProposalsDb } from "../core/proposals-db.js";
 import { closeAllTerminals, closeTerminal, setTerminalGatewayUrl, createTerminal, listTerminals, ptyBackend, resizeTerminal, streamTerminal, terminalsEnabled, writeTerminal } from "./terminal.js";
 import { hasGatewayToken } from "./auth.js";
 import type { ArtifactType } from "../core/artifacts.js";
@@ -208,6 +210,113 @@ export interface GatewayHandle {
 
 const TURN_BODY_MAX_BYTES = 12 * 1024 * 1024;
 const harnessActiveTurns = new Set<string>();
+const ambientContextSessions = new Map<string, string>();
+
+function writeSse(res: ServerResponse, event: string, payload: unknown): void {
+  if (res.destroyed || res.writableEnded) return;
+  res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+}
+
+/** POST /api/chat/stream: one cancellable SSE response around the same
+ *  canonical sessions/:id/turns route used by every other BaseSpace view. */
+async function handleChatStream(req: IncomingMessage, res: ServerResponse, deps: GatewayDeps, body: Record<string, unknown>): Promise<void> {
+  const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
+  const message = typeof body.message === "string" ? body.message : "";
+  if (!sessionId || !message.trim()) { sendJson(res, 400, { error: "sessionId and non-empty message are required" }); return; }
+  const session = await getSession(sessionId);
+  if (!session) { sendJson(res, 404, { error: `no such session: ${sessionId}` }); return; }
+
+  const controller = new AbortController();
+  const unsubscribe = subscribeToAllEvents((type, payload) => {
+    if (payload.sessionId !== sessionId) return;
+    if (type === "agent.turn.delta") writeSse(res, "token", { text: String(payload.delta ?? "") });
+    else if (type === "agent.turn.thinking.delta") writeSse(res, "thinking_token", { text: String(payload.delta ?? "") });
+    else if (type === "tool.call.start") writeSse(res, "status", { status: "thinking", detail: `Using ${String(payload.name ?? "a tool")}` });
+    else if (type === "approval.requested") writeSse(res, "approval_required", { approvalId: payload.approvalId, toolName: payload.toolName, args: payload.args, reason: payload.reason });
+  });
+  res.writeHead(200, { "content-type":"text/event-stream", "cache-control":"no-cache, no-transform", connection:"keep-alive", "x-accel-buffering":"no" });
+  writeSse(res, "status", { status:"thinking", model:deps.model.id, slot:0 });
+  const keepalive=setInterval(()=>{if(!res.destroyed&&!res.writableEnded)res.write(": ping\n\n");},15_000);
+  keepalive.unref?.();
+  let disconnected=false;
+  const onClose=()=>{
+    // Node emits `close` after a successfully completed response as well as
+    // when the peer disconnects. Only an incomplete response means the
+    // browser went away; treating normal close as cancellation races the
+    // final result and produces the misleading "Turn cancelled" reply.
+    if (res.writableEnded || res.finished) return;
+    disconnected=true;
+    controller.abort(new DOMException("Chat stream disconnected","AbortError"));
+    void cancelSession(sessionId,"chat stream disconnected").catch(()=>undefined);
+  };
+  const onRequestAborted=()=>onClose();
+  // `close` is emitted for normal completion too; `finish` marks that the
+  // response was fully flushed to the client. Listen for request abort as
+  // the primary disconnect signal and retain `close` for socket teardown.
+  req.on("aborted",onRequestAborted);
+  res.on("close",onClose);
+  const context = body.contextState && typeof body.contextState === "object" ? body.contextState as Record<string, unknown> : {};
+  const thinkingMode = body.thinkingMode === "deep" ? "high" : "fast";
+  const internalBody = {
+    userMessage:message,
+    reasoningMode:thinkingMode,
+    planMode:body.planMode === true,
+    enableUi:body.enableUi === true,
+    openui:body.openui === true,
+    openuiPrompt:typeof body.openuiPrompt === "string" ? body.openuiPrompt : undefined,
+    images:body.images,
+    activeWindowTitle:typeof context.windowTitle === "string" ? context.windowTitle : undefined,
+    fusedContextState:JSON.stringify(context).slice(0,12_000),
+    ocrText:typeof context.ocrSnippet === "string" ? context.ocrSnippet.slice(0,12_000) : undefined,
+  };
+  try {
+    const headers: Record<string,string> = { "content-type":"application/json" };
+    if (deps.token) headers.authorization = `Bearer ${deps.token}`;
+    const localPort = req.socket.localPort ?? 8787;
+    const response = await fetch(`http://127.0.0.1:${localPort}/sessions/${encodeURIComponent(sessionId)}/turns`, {
+      method:"POST", headers, body:JSON.stringify(internalBody), signal:controller.signal,
+    });
+    const result = await response.json().catch(()=>({ error:`Agent-OS returned HTTP ${response.status}` })) as Record<string, unknown>;
+    if (!response.ok) throw new Error(String(result.error ?? `Agent-OS returned HTTP ${response.status}`));
+    if (body.enableUi === true && typeof result.finalContent === "string" && result.finalContent.trim().startsWith("{")) {
+      writeSse(res,"ui_spec",{response:result.finalContent});
+    }
+    if (result.cancelled === true) writeSse(res,"cancelled",result);
+    else writeSse(res,"done",result);
+  } catch (error) {
+    if (!disconnected) writeSse(res,"error",{message:error instanceof Error?error.message:String(error)});
+  } finally {
+    clearInterval(keepalive);
+    req.off("aborted",onRequestAborted);
+    res.off("close",onClose);
+    unsubscribe();
+    if (!res.destroyed && !res.writableEnded) res.end();
+  }
+}
+
+async function evaluateAmbientContext(deps: GatewayDeps, context: Record<string, unknown>): Promise<void> {
+  try {
+    const agents=await listAgentRecords();
+    const agent=agents.find((item)=>item.id==="hemera")??agents[0];
+    if (!agent) return;
+    const model=(await createModelForAgent(agent.id))??deps.model;
+    // Ambient context evaluation is deliberately local-only even when an operator has configured another provider elsewhere.
+    if (!model.id.startsWith("llama.cpp:")) return;
+    let sessionId=ambientContextSessions.get(agent.id);
+    let ambient=sessionId?await getSession(sessionId):undefined;
+    if (!ambient || ambient.status!=="active") {
+      ambient=await createSession({agentId:agent.id,title:"Ambient Context"});
+      sessionId=ambient.id;
+      ambientContextSessions.set(agent.id,sessionId);
+    }
+    const result=await runTurn({
+      sessionId:sessionId!,agentId:agent.id,userMessage:"Review this settled desktop context. If it suggests a clearly useful proactive suggestion, state it briefly; otherwise reply exactly NONE. Do not take actions or call tools.",
+      model,worker:deps.worker,inferenceLane:"background",reasoningMode:"fast",maxTokens:512,onlyTools:[],planMode:true,injectMemory:false,
+      dynamicContext:{activeWindowTitle:typeof context.windowTitle==="string"?context.windowTitle:undefined,fusedContextState:JSON.stringify(context).slice(0,12_000),ocrText:typeof context.ocrSnippet==="string"?context.ocrSnippet.slice(0,5000):undefined},
+    });
+    await publishEvent("context.evaluated",{sessionId,contextState:context,suggestion:result.finalContent});
+  } catch(error) { console.error("[gateway] ambient context evaluation failed:",error instanceof Error?error.message:error); }
+}
 
 function readRequestBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {
@@ -367,6 +476,7 @@ function mcpDeps(deps: GatewayDeps): McpDeps {
         sessionId: session.id,
         agentId,
         userMessage: message,
+        inferenceLane: "interactive",
         model,
         worker: deps.worker,
         skills: deps.skills,
@@ -441,6 +551,7 @@ async function resumeAfterDecision(deps: GatewayDeps, approval: ApprovalRequest)
       sessionId: session.id,
       agentId: session.agentId,
       userMessage,
+      inferenceLane: inFlowStep ? "background" : "interactive",
       enableUi: approval.toolName === "ui.act",
       uiRequest: approval.toolName === "ui.act"
         ? (operation, input, timeoutMs = 60000) => requestUi({
@@ -502,6 +613,32 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: GatewayDep
   const url = new URL(req.url ?? "/", "http://localhost");
   const method = req.method ?? "GET";
   const segments = url.pathname.split("/").filter(Boolean);
+
+  if (method === "POST" && segments.length === 3 && segments[0] === "api" && segments[1] === "chat" && segments[2] === "stream") {
+    await handleChatStream(req,res,deps,await readRequestBody(req,TURN_BODY_MAX_BYTES));
+    return;
+  }
+  if (method === "POST" && segments.length === 2 && segments[0] === "api" && segments[1] === "context") {
+    const body=await readRequestBody(req,64*1024);
+    const raw=body.contextState;
+    if (body.event!=="high_saliency_context" || !raw || typeof raw!=="object") {
+      sendJson(res,400,{error:'Expected {event:"high_saliency_context",contextState:{...}}'});
+      return;
+    }
+    const candidate=raw as Record<string,unknown>;
+    const context={
+      activeApp:typeof candidate.activeApp==="string"?candidate.activeApp.slice(0,200):"",
+      windowTitle:typeof candidate.windowTitle==="string"?candidate.windowTitle.slice(0,1000):"",
+      saliencyScore:typeof candidate.saliencyScore==="number"?Math.max(0,Math.min(1,candidate.saliencyScore)):0,
+      ocrSnippet:typeof candidate.ocrSnippet==="string"?candidate.ocrSnippet.slice(0,5000):"",
+      recentEntities:Array.isArray(candidate.recentEntities)?candidate.recentEntities.filter((v):v is string=>typeof v==="string").slice(0,12):[],
+      updatedAt:typeof candidate.updatedAt==="string"?candidate.updatedAt.slice(0,80):new Date().toISOString(),
+    };
+    await publishEvent("context.high_saliency",{contextState:context});
+    sendJson(res,202,{accepted:true});
+    void evaluateAmbientContext(deps,context);
+    return;
+  }
 
   if (method === "GET" && segments.length === 1 && segments[0] === "health") {
     sendJson(res, 200, { ok: true });
@@ -811,6 +948,24 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: GatewayDep
 
   // ---- BaseSpace bridge (basespace.ts) — BaseSpace pushes a snapshot of
   // its state for the agents to read, and reads back what agents added. ----
+  if (segments[0] === "api" && segments[1] === "proposals") {
+    const db = new ProposalsDb();
+    try {
+      if (method === "GET" && segments.length === 2) {
+        sendJson(res, 200, { proposals: db.list() });
+        return;
+      }
+      if (method === "POST" && segments.length === 4 && (segments[3] === "approve" || segments[3] === "reject")) {
+        const id = segments[2]!;
+        const status = segments[3] === "approve" ? "APPROVED" : "REJECTED";
+        const updated = db.resolve(id, status, "human");
+        sendJson(res, 200, { proposal: updated });
+        return;
+      }
+    } finally {
+      db.close();
+    }
+  }
   if (segments[0] === "basespace") {
     if (segments[1] === "snapshot" && segments.length === 2) {
       if (method === "POST") {
@@ -1341,6 +1496,15 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: GatewayDep
         sessionId: session.id,
         agentId: session.agentId,
         userMessage: body.userMessage,
+        inferenceLane: "interactive",
+        reasoningMode: body.reasoningMode === "high" ? "high" : "fast",
+        maxTokens: body.reasoningMode === "high" ? 4096 : 1024,
+        dynamicContext: {
+          ...(typeof body.activeWindowTitle === "string" ? { activeWindowTitle: body.activeWindowTitle.slice(0, 1000) } : {}),
+          ...(typeof body.fusedContextState === "string" ? { fusedContextState: body.fusedContextState.slice(0, 12000) } : {}),
+          ...(typeof body.ocrText === "string" ? { ocrText: body.ocrText.slice(0, 12000) } : {}),
+          ...(typeof body.retrievedNotes === "string" ? { retrievedNotes: body.retrievedNotes.slice(0, 12000) } : {}),
+        },
         enableUi: body.enableUi === true,
         openuiPrompt: typeof body.openuiPrompt === "string" ? body.openuiPrompt : undefined,
         harnessDataDir: process.env.AGENT_OS_DATA_DIR,

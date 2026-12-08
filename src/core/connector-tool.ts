@@ -13,6 +13,7 @@
 
 import { createClaudeCliModel } from "./models/claude-cli.js";
 import { listConnectors, toolPrefix, type Connector } from "./connectors.js";
+import { localInferenceConfig } from "../config.js";
 
 const MAX_OUTPUT = 8000;
 
@@ -23,6 +24,7 @@ const RELAY_PROMPT =
 
 /** The connectors an agent may use now: enabled and connected. */
 export function usableConnectors(): Connector[] {
+  if (localInferenceConfig.only) return [];
   return listConnectors().connectors.filter((c) => c.enabled && c.status === "connected");
 }
 

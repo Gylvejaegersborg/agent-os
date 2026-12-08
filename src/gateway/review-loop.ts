@@ -83,6 +83,7 @@ export async function runReview(agentId: string, deps: ReviewDeps, opts: { trigg
       sessionId,
       agentId,
       userMessage: prompt,
+      inferenceLane: "background",
       model,
       worker: deps.worker,
       skills: deps.skills,

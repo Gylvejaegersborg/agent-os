@@ -6,6 +6,11 @@ data-test/
 *.tsbuildinfo
 .DS_Store
 
+# Local-only provider credentials; commit only the redacted example file.
+.env
+.env.*
+!.env.example
+
 # desktop sensor: local privacy rules and offline spool never go in git
 desktop/sensor/privacy.json
 desktop/sensor/spool.jsonl

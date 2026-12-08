@@ -23,6 +23,7 @@
 //   HINDSIGHT_BANK_PREFIX  optional bank-name prefix (default "agent-os")
 //   HINDSIGHT_RECALL_TOKENS optional recall budget in tokens (default 600)
 
+import { localInferenceConfig } from "../config.js";
 const warned = new Set<string>();
 /** A bank is created by an agent's first retain, so reading an agent that
  *  hasn't remembered anything yet is a 404 — an empty memory, not a failure.
@@ -41,7 +42,7 @@ function warnOnce(kind: string, err: unknown): void {
 }
 
 export function hindsightConfigured(): boolean {
-  return Boolean(process.env.HINDSIGHT_URL);
+  return !localInferenceConfig.only && Boolean(process.env.HINDSIGHT_URL);
 }
 
 export function hindsightBank(agentId: string): string {

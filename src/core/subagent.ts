@@ -97,6 +97,7 @@ export async function spawnSubagentTask(opts: SpawnSubagentOptions): Promise<Sub
       sessionId,
       agentId: opts.agentId,
       userMessage: opts.goal,
+      inferenceLane: "background",
       model: opts.model,
       worker: opts.worker,
       skills: opts.skills,

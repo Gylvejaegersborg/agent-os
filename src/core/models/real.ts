@@ -14,6 +14,7 @@ import { listToolDefinitions, toToolSpec } from "../tool-registry.js";
 import { textWithImageNote, type ModelAdapter, type ModelCallOptions, type ModelImage, type ModelMessage, type ModelResponse, type ToolSpec } from "../model.js";
 import { appendEvent, project } from "../eventlog.js";
 import { claudeCliAvailable, createClaudeCliModel } from "./claude-cli.js";
+import { localInferenceConfig } from "../../config.js";
 
 export type { ToolSpec } from "../model.js";
 
@@ -342,6 +343,215 @@ export function createOpenAiModel(opts: OpenAiOptions): ModelAdapter {
   };
 }
 
+interface LocalLlamaOptions {
+  baseUrl?: string;
+  model?: string;
+  liveSlot?: number;
+  backgroundSlot?: number;
+}
+
+function stripThinkBlocks(text: string): string {
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+
+/** OpenAI-compatible llama-server adapter. It does not send an auth token,
+ *  pins each request to one of the two server slots, and always asks the
+ *  server to retain the prompt prefix for that slot. */
+export function createLocalLlamaModel(options: LocalLlamaOptions = {}): ModelAdapter {
+  const model = options.model ?? localInferenceConfig.model;
+  const base = (options.baseUrl ?? localInferenceConfig.baseUrl).replace(/\/$/, "");
+  const baseUrl = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
+  const liveSlot = options.liveSlot ?? localInferenceConfig.liveSlot;
+  const backgroundSlot = options.backgroundSlot ?? localInferenceConfig.backgroundSlot;
+
+  const makeBody = (messages: ModelMessage[], callOpts: ModelCallOptions | undefined, stream: boolean) => {
+    const lane = callOpts?.inferenceLane ?? "interactive";
+    const tools = callOpts?.tools ?? registryToolSpecs();
+    const body: Record<string, unknown> = {
+      model,
+      messages: messages.map((m) => ({
+        role: m.role === "tool" ? "user" : m.role,
+        content: toOpenAiContent(m),
+      })),
+      temperature: 1.0,
+      top_p: 0.95,
+      max_tokens: callOpts?.maxTokens ?? (lane === "background" ? 4096 : 1024),
+      id_slot: lane === "background" ? backgroundSlot : liveSlot,
+      cache_prompt: true,
+      chat_template_kwargs: callOpts?.reasoningMode === "high" ? { thinking: "high" } : { enable_thinking: false },
+      stream,
+    };
+    if (tools.length) {
+      body.tools = tools.map((t) => ({
+        type: "function",
+        function: { name: t.name, description: t.description, parameters: t.parameters },
+      }));
+    }
+    if (stream) body.stream_options = { include_usage: true };
+    return body;
+  };
+
+  const parseChoice = (json: any): ModelResponse => {
+    const choice = json.choices?.[0]?.message;
+    const calls = (choice?.tool_calls ?? []).map((call: any) => ({
+      name: call.function?.name ?? "",
+      args: parseToolArgs(call.function?.arguments),
+    })).filter((call: { name: string }) => call.name);
+    const cacheN = json.timings?.cache_n ?? json.usage?.prompt_tokens_details?.cached_tokens;
+    const usage = json.usage
+      ? {
+          inputTokens: json.usage.prompt_tokens ?? 0,
+          outputTokens: json.usage.completion_tokens ?? 0,
+          ...(typeof cacheN === "number" && cacheN > 0 ? { cachedInputTokens: cacheN } : {}),
+        }
+      : undefined;
+    const content = stripThinkBlocks(choice?.content ?? "");
+    return {
+      content,
+      ...(calls[0] ? { toolCall: calls[0] } : {}),
+      ...(calls.length > 1 ? { toolCalls: calls } : {}),
+      ...(usage ? { usage } : {}),
+    };
+  };
+
+  return {
+    id: `llama.cpp:${model}`,
+    async complete(messages: ModelMessage[], callOpts?: ModelCallOptions): Promise<ModelResponse> {
+      const res = await fetch(baseUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(makeBody(messages, callOpts, false)),
+        signal: callOpts?.signal,
+      });
+      const json: any = await res.json();
+      if (!res.ok) throw new Error(`llama-server error ${res.status}: ${JSON.stringify(json).slice(0, 500)}`);
+      return parseChoice(json);
+    },
+
+    async completeStream(messages: ModelMessage[], onDelta: (deltaText: string) => void, callOpts?: ModelCallOptions): Promise<ModelResponse> {
+      const res = await fetch(baseUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(makeBody(messages, callOpts, true)),
+        signal: callOpts?.signal,
+      });
+      if (!res.ok) {
+        const error = await res.text();
+        throw new Error(`llama-server error ${res.status}: ${error.slice(0, 500)}`);
+      }
+      if (!res.body) throw new Error("llama-server returned no SSE response body");
+
+      const decoder = new TextDecoder();
+      const reader = res.body.getReader();
+      let lineBuffer = "";
+      let pendingText = "";
+      let insideThink = false;
+      let visibleContent = "";
+      let usage: ModelResponse["usage"];
+      const toolParts = new Map<number, { id?: string; name: string; arguments: string }>();
+
+      const emit = (value: string) => {
+        if (value) {
+          visibleContent += value;
+          onDelta(value);
+        }
+      };
+      const emitThinking = (value: string) => { if (value) callOpts?.onThinkingToken?.(value); };
+      const filterText = (chunk: string, final = false) => {
+        pendingText += chunk;
+        while (pendingText) {
+          if (insideThink) {
+            const end = pendingText.toLowerCase().indexOf("</think>");
+            if (end < 0) {
+              if (final) { emitThinking(pendingText); pendingText = ""; }
+              else {
+                let keep = 0;
+                const lower=pendingText.toLowerCase();
+                for(let n=1;n<"</think>".length&&n<=lower.length;n++)if("</think>".startsWith(lower.slice(-n)))keep=n;
+                emitThinking(keep?pendingText.slice(0,-keep):pendingText);
+                pendingText=keep?pendingText.slice(-keep):"";
+              }
+              break;
+            }
+            emitThinking(pendingText.slice(0,end));
+            pendingText = pendingText.slice(end + 8);
+            insideThink = false;
+            continue;
+          }
+          const start = pendingText.toLowerCase().indexOf("<think>");
+          if (start >= 0) {
+            emit(pendingText.slice(0, start));
+            pendingText = pendingText.slice(start + 7);
+            insideThink = true;
+            continue;
+          }
+          if (final) {
+            emit(pendingText);
+            pendingText = "";
+            break;
+          }
+          let keep = 0;
+          const lower = pendingText.toLowerCase();
+          for (let n = 1; n < "<think>".length && n <= lower.length; n++) {
+            if ("<think>".startsWith(lower.slice(-n))) keep = n;
+          }
+          emit(keep ? pendingText.slice(0, -keep) : pendingText);
+          pendingText = keep ? pendingText.slice(-keep) : "";
+          break;
+        }
+      };
+      const processLine = (line: string) => {
+        if (!line.startsWith("data:")) return;
+        const raw = line.slice(5).trim();
+        if (!raw || raw === "[DONE]") return;
+        let event: any;
+        try { event = JSON.parse(raw); } catch { return; }
+        const choice = event.choices?.[0];
+        const delta = choice?.delta;
+        if (typeof delta?.content === "string") filterText(delta.content);
+        for (const part of delta?.tool_calls ?? []) {
+          const current = toolParts.get(part.index) ?? { name: "", arguments: "" };
+          if (part.id) current.id = part.id;
+          if (part.function?.name) current.name += part.function.name;
+          if (part.function?.arguments) current.arguments += part.function.arguments;
+          toolParts.set(part.index, current);
+        }
+        const cacheN = event.timings?.cache_n ?? event.usage?.prompt_tokens_details?.cached_tokens;
+        if (event.usage) {
+          usage = {
+            inputTokens: event.usage.prompt_tokens ?? 0,
+            outputTokens: event.usage.completion_tokens ?? 0,
+            ...(typeof cacheN === "number" && cacheN > 0 ? { cachedInputTokens: cacheN } : {}),
+          };
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        lineBuffer += decoder.decode(value, { stream: true });
+        const lines = lineBuffer.split(/\r?\n/);
+        lineBuffer = lines.pop() ?? "";
+        for (const line of lines) processLine(line);
+      }
+      lineBuffer += decoder.decode();
+      if (lineBuffer) processLine(lineBuffer);
+      filterText("", true);
+
+      const calls = [...toolParts.entries()].sort(([a], [b]) => a - b).map(([, call]) => ({
+        name: call.name,
+        args: parseToolArgs(call.arguments),
+      })).filter((call) => call.name);
+      return {
+        content: visibleContent.trim(),
+        ...(calls[0] ? { toolCall: calls[0] } : {}),
+        ...(calls.length > 1 ? { toolCalls: calls } : {}),
+        ...(usage ? { usage } : {}),
+      };
+    },
+  };
+}
+
 /** Reads well-known env vars and returns whichever real adapter is
  *  available, or undefined if none are configured — lets the CLI degrade
  *  gracefully to the stub model instead of crashing when no key is set.
@@ -352,6 +562,7 @@ export function createOpenAiModel(opts: OpenAiOptions): ModelAdapter {
  *  See createModelForAgent() below for where this comes from in
  *  practice (an agent's own registered default-model preference). */
 export function createModelFromEnv(preferredModel?: string): ModelAdapter | undefined {
+  if (localInferenceConfig.only) return createLocalLlamaModel();
   const anthropicKey = process.env.ANTHROPIC_TOKEN ?? process.env.ANTHROPIC_API_KEY;
   if (anthropicKey) return createAnthropicModel({ apiKey: anthropicKey, ...(preferredModel ? { model: preferredModel } : {}) });
 
@@ -662,7 +873,7 @@ export async function getAgentDefaultModel(agentId: string): Promise<string | un
 // installed Claude CLI); otherwise the agent falls back to the default
 // provider, with a one-time warning.
 
-export const PROVIDERS = ["anthropic", "openai", "ollama", "claude-cli"] as const;
+export const PROVIDERS = ["llama.cpp", "anthropic", "openai", "ollama", "claude-cli"] as const;
 export type ProviderName = (typeof PROVIDERS)[number];
 
 export interface ModelRef {
@@ -694,6 +905,17 @@ async function ollamaReachable(baseUrl: string): Promise<boolean> {
 
 /** Which providers this gateway process can actually use right now. */
 export async function listProviders(ollamaOpts: OllamaOptions = {}): Promise<{ name: ProviderName; available: boolean; detail: string }[]> {
+  if (localInferenceConfig.only) {
+    let available = false;
+    try { available = (await fetch(`${localInferenceConfig.baseUrl}/health`, { signal: AbortSignal.timeout(1200) })).ok; } catch { /* local server is offline */ }
+    return [
+      { name: "llama.cpp", available, detail: `Local llama-server at ${localInferenceConfig.baseUrl}` },
+      { name: "anthropic", available: false, detail: "Disabled by AGENT_OS_LOCAL_ONLY" },
+      { name: "openai", available: false, detail: "Disabled by AGENT_OS_LOCAL_ONLY" },
+      { name: "ollama", available: false, detail: "Disabled by AGENT_OS_LOCAL_ONLY" },
+      { name: "claude-cli", available: false, detail: "Disabled by AGENT_OS_LOCAL_ONLY" },
+    ];
+  }
   const ollamaUrl = ollamaOpts.baseUrl ?? "http://localhost:11434/v1/chat/completions";
   return [
     {
@@ -715,6 +937,8 @@ export async function listProviders(ollamaOpts: OllamaOptions = {}): Promise<{ n
  *  gateway has no access to it. */
 async function createModelForProvider(provider: ProviderName, model: string | undefined, ollamaOpts: OllamaOptions): Promise<ModelAdapter | undefined> {
   switch (provider) {
+    case "llama.cpp":
+      return createLocalLlamaModel({ ...(model ? { model } : {}) });
     case "anthropic": {
       const key = process.env.ANTHROPIC_API_KEY ?? process.env.ANTHROPIC_TOKEN;
       return key ? createAnthropicModel({ apiKey: key, ...(model ? { model } : {}) }) : undefined;
@@ -745,6 +969,7 @@ const warnedUnavailable = new Set<string>();
  *  An unavailable explicit provider falls back to the default order
  *  WITHOUT the model name (it belongs to the other provider). */
 export async function createModelFromRef(ref: string | undefined, ollamaOpts: OllamaOptions = {}): Promise<ModelAdapter | undefined> {
+  if (localInferenceConfig.only) return createLocalLlamaModel();
   const { provider, model } = parseModelRef(ref);
   if (provider) {
     const adapter = await createModelForProvider(provider, model, ollamaOpts);
@@ -765,6 +990,7 @@ export async function createModelFromRef(ref: string | undefined, ollamaOpts: Ol
  *  agent's preference, e.g. "claude-cli:sonnet") when set, otherwise the
  *  original Anthropic → OpenAI → Ollama order. */
 export async function createDefaultModel(ollamaOpts: OllamaOptions = {}): Promise<ModelAdapter | undefined> {
+  if (localInferenceConfig.only) return createLocalLlamaModel();
   const ref = process.env.AGENT_OS_DEFAULT_MODEL?.trim();
   return ref ? createModelFromRef(ref, ollamaOpts) : createModelFromEnvOrOllama(ollamaOpts);
 }
@@ -787,6 +1013,7 @@ export async function createModelForAgent(
   agentId: string,
   ollamaOpts: OllamaOptions = {},
 ): Promise<ModelAdapter | undefined> {
+  if (localInferenceConfig.only) return createLocalLlamaModel();
   // An empty preference (a restore back to "no model set") means the default.
   const preferred = (await getAgentDefaultModel(agentId)) || process.env.AGENT_OS_DEFAULT_MODEL;
   return createModelFromRef(preferred, ollamaOpts);

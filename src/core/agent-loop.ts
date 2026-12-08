@@ -34,6 +34,7 @@ import { adoptFlow } from "./flow-proposals.js";
 import type { UiOutcome } from "./ui-bridge.js";
 import { requestApproval } from "./approvals.js";
 import { recordHarnessTrajectory } from "./harness-refinement.js";
+import { buildPrefixCachedMessages } from "./prompt-builder.js";
 
 export interface AgentTurnResult {
   sessionId: string;
@@ -61,6 +62,17 @@ export interface RunTurnOptions {
   userMessage: string;
   model: ModelAdapter;
   worker: Worker;
+  /** Interactive HUD/user work stays in slot 0; unattended work uses slot 1. */
+  inferenceLane?: "interactive" | "background";
+  reasoningMode?: "fast" | "high";
+  maxTokens?: number;
+  /** Optional live desktop/context payload, appended only to the newest user message. */
+  dynamicContext?: {
+    activeWindowTitle?: string;
+    fusedContextState?: string;
+    ocrText?: string;
+    retrievedNotes?: string;
+  };
   maxToolHops?: number;
   /** Overrides the per-run cap on tool executions (maxToolExecutionsPerRun) for this turn: a flow step that has a whole
    *  list to write needs more than a chat reply does. */
@@ -330,7 +342,7 @@ export async function getModelFacingHistory(sessionId: string): Promise<ModelMes
  *  ever be able to take down a turn that would otherwise have succeeded
  *  uncompacted (a provider that's already over its own limit will fail
  *  on the REAL call moments later anyway, with its own real error). */
-async function maybeCompactSession(sessionId: string, model: ModelAdapter): Promise<void> {
+async function maybeCompactSession(sessionId: string, model: ModelAdapter, inferenceLane: "interactive" | "background"): Promise<void> {
   const full = await getSessionHistory(sessionId);
   if (full.length < COMPACTION_MIN_MESSAGES) return;
   const compaction = await getCompactionState(sessionId);
@@ -351,7 +363,12 @@ async function maybeCompactSession(sessionId: string, model: ModelAdapter): Prom
           "Summarize the following conversation concisely but completely — preserve concrete facts, decisions, file paths, and anything a continuation would genuinely need. Prose is fine; do not editorialize or add commentary about the summarization itself.",
       },
       { role: "user", content: `${priorSummaryPart}Conversation to summarize:\n\n${transcript}` },
-    ], { tools: [] });
+    ], {
+      tools: [],
+      inferenceLane,
+      reasoningMode: inferenceLane === "background" ? "high" : "fast",
+      maxTokens: inferenceLane === "background" ? 4096 : 1024,
+    });
     await appendEvent(sessionStream(sessionId), "session.compacted", { summary: result.content, throughIndex: newThroughIndex });
   } catch (err) {
     console.error(`[agent-loop] context compaction failed for session ${sessionId} (continuing uncompacted):`, err instanceof Error ? err.message : err);
@@ -817,6 +834,10 @@ export async function runTurn(opts: RunTurnOptions): Promise<AgentTurnResult> {
   const userMessage = images ? `${opts.userMessage}${IMAGE_MARKER}` : opts.userMessage;
   const injectMemory = opts.injectMemory ?? true;
   const maxHops = opts.maxToolHops ?? 3;
+  const inferenceLane = opts.inferenceLane ?? "interactive";
+  const reasoningMode = opts.reasoningMode ?? (inferenceLane === "background" ? "high" : "fast");
+  const maxTokens = opts.maxTokens ?? (inferenceLane === "background" ? 4096 : 1024);
+  const turnTimestamp = new Date().toISOString();
 
   // Registers (or touches) this sessionId in the Session registry
   // (session.ts) — see ensureSession()'s doc comment: existing callers
@@ -895,7 +916,7 @@ export async function runTurn(opts: RunTurnOptions): Promise<AgentTurnResult> {
   // messages — so if this turn is the one that pushes history over
   // threshold, the compaction already applies to THIS turn's own model
   // calls via getModelFacingHistory() below, not just the next one.
-  await maybeCompactSession(sessionId, model);
+  await maybeCompactSession(sessionId, model, inferenceLane);
 
   // A model/provider error (rate limit, network blip, bad key, ...)
   // thrown anywhere in the hop loop below used to just propagate
@@ -966,12 +987,26 @@ export async function runTurn(opts: RunTurnOptions): Promise<AgentTurnResult> {
     // prompt would order identity before capability context.
     // Stable parts first, the ones that change from turn to turn (focus, recalled memory) last: the provider caches a prompt by its
     // prefix, so this keeps the long unchanging part reusable.
-    const systemParts = [personaText, orgText, catalogText, subagentText, nominationText, artifactText, baseSpaceText, fileToolsText, planModeText, openuiPrompt, focusText, memoryText].filter(
-      Boolean,
-    );
-    const messages: ModelMessage[] = systemParts.length
-      ? [{ role: "system", content: systemParts.join("\n\n") }, ...history]
-      : history;
+    // Blocks 1–3 stay stable as turn-specific context changes. Desktop,
+    // focus, memory, and timestamp data are appended to the newest user
+    // message as Block 4.
+    const systemParts = [personaText, subagentText, nominationText, artifactText, fileToolsText, planModeText, openuiPrompt].filter(Boolean);
+    const retrievedContext = [orgText, focusText, memoryText, baseSpaceText, opts.dynamicContext?.retrievedNotes]
+      .filter(Boolean)
+      .join("\n\n");
+    const messages = buildPrefixCachedMessages({
+      systemIdentity: systemParts.join("\n\n") || "You are Agent-OS, a local agent harness.",
+      toolSchemas: tools,
+      ...(catalogText ? { activeSkills: [{ name: "session-skill-catalog", content: catalogText }] } : {}),
+      history,
+      ephemeralTail: {
+        timestamp: turnTimestamp,
+        ...(opts.dynamicContext?.activeWindowTitle ? { activeWindowTitle: opts.dynamicContext.activeWindowTitle } : {}),
+        ...(opts.dynamicContext?.fusedContextState ? { fusedContextState: opts.dynamicContext.fusedContextState } : {}),
+        ...(opts.dynamicContext?.ocrText ? { ocrText: opts.dynamicContext.ocrText } : {}),
+        ...(retrievedContext ? { retrievedContext } : {}),
+      },
+    }) as ModelMessage[];
     // Prefer real incremental streaming when this model adapter supports
     // it (model.ts's ModelAdapter.completeStream) — publishes each chunk
     // on the real event bus AS IT ARRIVES, not just the final assembled
@@ -994,9 +1029,17 @@ export async function runTurn(opts: RunTurnOptions): Promise<AgentTurnResult> {
                   console.error("[agent-loop] failed to publish turn delta:", err instanceof Error ? err.message : err);
                 });
               },
-              { tools, signal: turnAbort.signal },
+              { tools, signal: turnAbort.signal, inferenceLane, reasoningMode, maxTokens,
+                onThinkingToken: (delta) => {
+                  publishEvent("agent.turn.thinking.delta", { sessionId, agentId, delta }).catch((err) => console.error("[agent-loop] failed to publish thinking delta:", err instanceof Error ? err.message : err));
+                },
+              },
             )
-          : model.complete(messages, { tools, signal: turnAbort.signal }),
+          : model.complete(messages, { tools, signal: turnAbort.signal, inferenceLane, reasoningMode, maxTokens,
+              onThinkingToken: (delta) => {
+                publishEvent("agent.turn.thinking.delta", { sessionId, agentId, delta }).catch((err) => console.error("[agent-loop] failed to publish thinking delta:", err instanceof Error ? err.message : err));
+              },
+            }),
         turnAbort.signal,
       );
     } catch (err) {

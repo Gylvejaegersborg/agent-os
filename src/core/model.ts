@@ -87,6 +87,14 @@ export const MAX_CALLS_PER_REPLY = 4;
 
 export interface ModelCallOptions {
   tools?: ToolSpec[];
+  /** The live HUD and user turns own slot 0; unattended work uses slot 1. */
+  inferenceLane?: "interactive" | "background";
+  /** Fast mode suppresses reasoning; high mode enables the model's reasoning template. */
+  reasoningMode?: "fast" | "high";
+  /** Per-call output bound. */
+  maxTokens?: number;
+  /** Optional transient reasoning deltas for a client that presents a collapsible trace. */
+  onThinkingToken?: (deltaText: string) => void;
   /** Aborted when the session is cancelled: adapters stop the in-flight request (fetch, child process) instead of letting it finish. */
   signal?: AbortSignal;
 }

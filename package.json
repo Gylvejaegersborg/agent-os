@@ -7,9 +7,11 @@
   "scripts": {
     "build": "tsc -b",
     "demo": "tsc -b && node dist/cli.js demo",
-    "chat": "tsc -b && node dist/cli.js chat",
-    "cli": "tsc -b && node dist/cli.js",
+    "chat": "tsc -b && node --env-file=.env dist/cli.js chat",
+    "cli": "tsc -b && node --env-file=.env dist/cli.js",
     "test-live-model": "tsc -b && node dist/test-live-model.js",
+    "test-local-llama": "tsc -b && node dist/test-local-llama.js",
+    "test-local-llama-live": "tsc -b && node --env-file=.env dist/test-local-llama-live.js",
     "test-cron": "tsc -b && node dist/test-cron.js",
     "test-eventbus": "tsc -b && node dist/test-eventbus.js",
     "test-webhook": "tsc -b && node dist/test-webhook.js",
@@ -20,7 +22,7 @@
     "test-approvals": "tsc -b && node dist/test-approvals.js",
     "test-worker-registry": "tsc -b && node dist/test-worker-registry.js",
     "test-tool-registry": "tsc -b && node dist/test-tool-registry.js",
-    "gateway": "tsc -b && node dist/gateway/cli.js",
+    "gateway": "tsc -b && node --env-file=.env dist/gateway/cli.js",
     "test-gateway": "tsc -b && node dist/test-gateway.js",
     "test-basespace": "tsc -b && node dist/test-basespace.js",
     "test-turn-endings": "tsc -b && node dist/test-turn-endings.js",
@@ -32,6 +34,9 @@
     "test-task-lifecycle": "tsc -b && node dist/test-task-lifecycle.js",
     "test-cross-harness-worker": "tsc -b && node dist/test-cross-harness-worker.js",
     "test-memory": "tsc -b && node dist/test-memory.js",
+    "test-unified-memory": "vitest run src/core/unified-memory.test.ts",
+    "test-vram-arbiter": "vitest run src/core/vram-arbiter.test.ts",
+    "test-idle-consolidator": "vitest run src/harness/idle-consolidator.test.ts",
     "test-memory-v2": "tsc -b && node dist/test-memory-v2.js",
     "test-identity-wiring": "tsc -b && node dist/test-identity-wiring.js",
     "test-memory-embeddings": "tsc -b && node dist/test-memory-embeddings.js",
@@ -86,7 +91,8 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "vitest": "^3.2.4"
   },
   "optionalDependencies": {
     "node-pty": "^1.1.0"

@@ -172,6 +172,7 @@ async function runStandup(deps: BaseSpaceCronDeps, cron: SnapshotCron, team: Sna
       sessionId: session.id,
       agentId: lead,
       userMessage: goal,
+      inferenceLane: "background",
       model,
       worker: deps.worker,
       skills: deps.skills,

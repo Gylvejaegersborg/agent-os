@@ -1,4 +1,5 @@
 import type { ToolSpec } from "./model.js";
+import { localInferenceConfig } from "../config.js";
 
 // Tool registry — declarative metadata ABOUT the tools dispatchTool()
 // (agent-loop.ts) already executes through, kept deliberately separate
@@ -112,7 +113,7 @@ export function listToolDefinitions(): ToolDefinition[] {
 export function resetToolRegistry(): void {
   registry.clear();
   for (const def of BUILTIN_TOOL_DEFINITIONS) registerTool(def);
-  if (process.env.HINDSIGHT_URL) registerTool(RECALL_MEMORY_TOOL);
+  if (process.env.HINDSIGHT_URL && !localInferenceConfig.only) registerTool(RECALL_MEMORY_TOOL);
 }
 
 export const BUILTIN_TOOL_DEFINITIONS: ToolDefinition[] = [
@@ -427,7 +428,7 @@ export const RECALL_MEMORY_TOOL: ToolDefinition = {
 };
 
 for (const def of BUILTIN_TOOL_DEFINITIONS) registerTool(def);
-if (process.env.HINDSIGHT_URL) registerTool(RECALL_MEMORY_TOOL);
+if (process.env.HINDSIGHT_URL && !localInferenceConfig.only) registerTool(RECALL_MEMORY_TOOL);
 
 /** Races `promise` against a timer of `timeoutMs`, returning `onTimeout()`'s
  *  result if the timer wins. `timeoutMs` undefined (the default for every

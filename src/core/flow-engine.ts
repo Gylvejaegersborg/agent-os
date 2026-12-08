@@ -252,6 +252,7 @@ async function runStepOnce(
         sessionId: session.id,
         agentId: step.agentId,
         userMessage,
+        inferenceLane: "background",
         model,
         worker: opts.worker,
         skills: opts.skills,

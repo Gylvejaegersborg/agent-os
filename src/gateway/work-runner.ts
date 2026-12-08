@@ -114,6 +114,7 @@ export function startWorkRunner(deps: WorkRunnerDeps, opts: { intervalMs?: numbe
           sessionId: session.id,
           agentId: item.assignee,
           userMessage: workPrompt(item, await nameOf(item.requestedBy)),
+          inferenceLane: "background",
           model,
           worker: deps.worker,
           skills: deps.skills,

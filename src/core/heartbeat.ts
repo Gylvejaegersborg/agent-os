@@ -76,6 +76,7 @@ export async function runHeartbeatTick(config: HeartbeatConfig): Promise<Heartbe
     sessionId: config.sessionId,
     agentId: config.agentId,
     userMessage: config.promptTemplate,
+    inferenceLane: "background",
     model: config.model,
     worker: config.worker,
     skills: config.skills,
