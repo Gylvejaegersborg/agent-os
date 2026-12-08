@@ -5,6 +5,8 @@ data-test/
 *.log
 *.tsbuildinfo
 .DS_Store
+__pycache__/
+*.py[cod]
 
 # Local-only provider credentials; commit only the redacted example file.
 .env
